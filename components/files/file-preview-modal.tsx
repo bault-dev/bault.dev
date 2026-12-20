@@ -180,11 +180,9 @@ export function FilePreviewModal({
               });
             }
 
-            if (result.file?.storageKey) {
-              const urlRes = await getDownloadUrl(result.file.storageKey);
-              if (urlRes.success && urlRes.url) {
-                setDownloadUrl(urlRes.url);
-              }
+            const urlRes = await getDownloadUrl(fileId);
+            if (urlRes.success && urlRes.url) {
+              setDownloadUrl(urlRes.url);
             }
           } else {
             setError(result.error || "Failed to load preview");
@@ -199,8 +197,8 @@ export function FilePreviewModal({
             });
           }
 
-          if (result.file?.storageKey) {
-            const urlRes = await getDownloadUrl(result.file.storageKey);
+          if (result.file) {
+            const urlRes = await getDownloadUrl(fileId);
             if (urlRes.success && urlRes.url) {
               setDownloadUrl(urlRes.url);
 

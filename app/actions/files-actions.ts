@@ -1,16 +1,9 @@
 "use server";
 
-import { randomUUID, scryptSync } from "node:crypto";
-import {
-	DeleteObjectCommand,
-	GetObjectCommand,
-	PutObjectCommand,
-	S3Client,
-} from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "node:crypto";
 import { and, count, desc, eq, inArray, isNull, sum } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { codeToHtml } from "shiki";
 import { db } from "@/db";
 import {
@@ -18,20 +11,160 @@ import {
 	fileShares,
 	files,
 	folders,
+	member,
 	user,
 } from "@/db/schema";
 import { auth } from "@/lib/auth";
 import { fileCategories, getCategoryForFile } from "@/lib/file-categories";
 import { getLanguageFromFileName } from "@/lib/file-utils";
+import {
+	createSignedDownloadUrl,
+	createSignedUploadUrl,
+	deleteStoredObject,
+} from "@/lib/r2";
+import { hashSharePassword, verifySharePassword } from "@/lib/share-password";
+import {
+	createShareUnlockValue,
+	getShareUnlockCookieName,
+	getShareUnlockCookieOptions,
+	verifyShareUnlockValue,
+} from "@/lib/share-unlock";
+import {
+	buildStorageKey,
+	isStorageKeyForOrganization,
+	isUuid,
+} from "@/lib/storage-key";
 
-const r2 = new S3Client({
-	region: "auto",
-	endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-	credentials: {
-		accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-		secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
-	},
-});
+type SessionResult = NonNullable<
+	Awaited<ReturnType<typeof auth.api.getSession>>
+>;
+
+async function getSession() {
+	return auth.api.getSession({
+		headers: await headers(),
+	});
+}
+
+async function requireActiveOrganization() {
+	const session = await getSession();
+	if (!session?.session.activeOrganizationId || !session.user.id) {
+		throw new Error("Unauthorized");
+	}
+
+	const organizationId = session.session.activeOrganizationId;
+	const [membership] = await db
+		.select({ id: member.id })
+		.from(member)
+		.where(
+			and(
+				eq(member.userId, session.user.id),
+				eq(member.organizationId, organizationId),
+			),
+		);
+
+	if (!membership) {
+		throw new Error("Unauthorized");
+	}
+
+	return { session, organizationId };
+}
+
+async function userCanAccessFile(
+	userId: string,
+	file: { id: string; organizationId: string },
+) {
+	const [membership] = await db
+		.select({ id: member.id })
+		.from(member)
+		.where(
+			and(
+				eq(member.userId, userId),
+				eq(member.organizationId, file.organizationId),
+			),
+		);
+
+	if (membership) {
+		return true;
+	}
+
+	const [collaboration] = await db
+		.select({ fileId: fileCollaborators.fileId })
+		.from(fileCollaborators)
+		.where(
+			and(
+				eq(fileCollaborators.fileId, file.id),
+				eq(fileCollaborators.userId, userId),
+			),
+		);
+
+	return !!collaboration;
+}
+
+async function getAccessibleFile(session: SessionResult, fileId: string) {
+	const [file] = await db.select().from(files).where(eq(files.id, fileId));
+	if (!file) {
+		return null;
+	}
+
+	const allowed = await userCanAccessFile(session.user.id, file);
+	return allowed ? file : null;
+}
+
+async function loadShareByToken(token: string) {
+	const [share] = await db
+		.select({
+			shareId: fileShares.id,
+			views: fileShares.views,
+			expiresAt: fileShares.expiresAt,
+			passwordHash: fileShares.passwordHash,
+			file: {
+				id: files.id,
+				name: files.name,
+				type: files.type,
+				size: files.size,
+				storageKey: files.storageKey,
+				organizationId: files.organizationId,
+				createdAt: files.createdAt,
+				updatedAt: files.updatedAt,
+			},
+		})
+		.from(fileShares)
+		.innerJoin(files, eq(fileShares.fileId, files.id))
+		.where(eq(fileShares.token, token));
+
+	return share ?? null;
+}
+
+async function isShareUnlocked(token: string, passwordHash: string | null) {
+	if (!passwordHash) {
+		return true;
+	}
+
+	const cookieStore = await cookies();
+	return verifyShareUnlockValue(
+		token,
+		passwordHash,
+		cookieStore.get(getShareUnlockCookieName(token))?.value,
+	);
+}
+
+function toPublicFileMetadata(file: {
+	id: string;
+	name: string;
+	type: string;
+	size: number;
+	createdAt: Date;
+	updatedAt: Date;
+}) {
+	return {
+		id: file.id,
+		name: file.name,
+		type: file.type,
+		size: file.size,
+		createdAt: file.createdAt,
+		updatedAt: file.updatedAt,
+	};
+}
 
 interface GetUploadUrlParams {
 	name: string;
@@ -40,29 +173,15 @@ interface GetUploadUrlParams {
 }
 
 export async function getUploadUrl({ name, type, size }: GetUploadUrlParams) {
-	const session = await auth.api.getSession({
-		headers: await headers(),
-	});
-
-	if (!session?.session.activeOrganizationId) {
-		throw new Error("Unauthorized: No active organization");
-	}
-
-	const organizationId = session.session.activeOrganizationId;
+	const { organizationId } = await requireActiveOrganization();
 	const fileId = randomUUID();
-	const extension = name.split(".").pop();
-	const storageKey = `projects/${organizationId}/${fileId}.${extension}`;
+	const storageKey = buildStorageKey(organizationId, fileId, name);
 
-	const signedUrl = await getSignedUrl(
-		r2,
-		new PutObjectCommand({
-			Bucket: process.env.R2_BUCKET_NAME,
-			Key: storageKey,
-			ContentType: type,
-			ContentLength: size,
-		}),
-		{ expiresIn: 600 }, // 10 minutes
-	);
+	const signedUrl = await createSignedUploadUrl({
+		storageKey,
+		contentType: type,
+		contentLength: size,
+	});
 
 	return { url: signedUrl, storageKey, fileId };
 }
@@ -77,12 +196,43 @@ interface SaveFileParams {
 }
 
 export async function saveFileToDatabase(fileData: SaveFileParams) {
-	const session = await auth.api.getSession({
-		headers: await headers(),
-	});
+	const { session, organizationId } = await requireActiveOrganization();
 
-	if (!session?.session.activeOrganizationId) {
-		throw new Error("Unauthorized");
+	if (!isUuid(fileData.id)) {
+		throw new Error("Invalid file id");
+	}
+
+	const expectedStorageKey = buildStorageKey(
+		organizationId,
+		fileData.id,
+		fileData.name,
+	);
+
+	if (
+		fileData.storageKey !== expectedStorageKey ||
+		!isStorageKeyForOrganization(
+			fileData.storageKey,
+			organizationId,
+			fileData.id,
+		)
+	) {
+		throw new Error("Invalid storage key");
+	}
+
+	if (fileData.folderId) {
+		const [folder] = await db
+			.select({ id: folders.id })
+			.from(folders)
+			.where(
+				and(
+					eq(folders.id, fileData.folderId),
+					eq(folders.organizationId, organizationId),
+				),
+			);
+
+		if (!folder) {
+			throw new Error("Folder not found");
+		}
 	}
 
 	await db.insert(files).values({
@@ -90,8 +240,8 @@ export async function saveFileToDatabase(fileData: SaveFileParams) {
 		name: fileData.name,
 		type: fileData.type,
 		size: fileData.size,
-		storageKey: fileData.storageKey,
-		organizationId: session.session.activeOrganizationId,
+		storageKey: expectedStorageKey,
+		organizationId,
 		uploadedBy: session.user.id,
 		folderId: fileData.folderId || null,
 		isEncrypted: false,
@@ -123,9 +273,9 @@ export async function listFiles(folderId?: string) {
 		orderBy: (table, { desc }) => [desc(table.createdAt)],
 		with: {
 			uploader: {
-				columns: { name: true, image: true }
-			}
-		}
+				columns: { name: true, image: true },
+			},
+		},
 	});
 
 	// Map to FileItem format used by the UI
@@ -141,7 +291,9 @@ export async function listFiles(folderId?: string) {
 		shared: false, // Not implemented in DB yet
 		access: "owner" as const,
 		folderId: file.folderId,
-		owner: file.uploader ? { name: file.uploader.name, image: file.uploader.image } : null
+		owner: file.uploader
+			? { name: file.uploader.name, image: file.uploader.image }
+			: null,
 	}));
 }
 
@@ -184,7 +336,10 @@ export async function listSharedFiles() {
 		shared: true,
 		access: "shared" as const,
 		folderId: file.folderId,
-		owner: (file.uploaderName || file.uploaderImage) ? { name: file.uploaderName, image: file.uploaderImage } : null,
+		owner:
+			file.uploaderName || file.uploaderImage
+				? { name: file.uploaderName, image: file.uploaderImage }
+				: null,
 	}));
 }
 
@@ -352,33 +507,31 @@ function formatDate(date: Date) {
 }
 
 export async function deleteFile(fileId: string) {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session?.session.activeOrganizationId) throw new Error("Unauthorized");
-
-	const orgId = session.session.activeOrganizationId;
+	const { organizationId } = await requireActiveOrganization();
 	const [file] = await db
 		.select()
 		.from(files)
-		.where(and(eq(files.id, fileId), eq(files.organizationId, orgId)));
+		.where(and(eq(files.id, fileId), eq(files.organizationId, organizationId)));
 
 	if (!file) return { success: false, error: "File not found" };
 
 	if (file.storageKey) {
-		try {
-			await r2.send(
-				new DeleteObjectCommand({
-					Bucket: process.env.R2_BUCKET_NAME,
-					Key: file.storageKey,
-				}),
+		if (isStorageKeyForOrganization(file.storageKey, organizationId, file.id)) {
+			try {
+				await deleteStoredObject(file.storageKey);
+			} catch (error) {
+				console.error("Failed to delete from R2:", error);
+			}
+		} else {
+			console.error(
+				"Refusing to delete a storage object outside the active organization namespace",
 			);
-		} catch (error) {
-			console.error("Failed to delete from R2:", error);
 		}
 	}
 
 	await db
 		.delete(files)
-		.where(and(eq(files.id, fileId), eq(files.organizationId, orgId)));
+		.where(and(eq(files.id, fileId), eq(files.organizationId, organizationId)));
 	revalidatePath("/");
 	return { success: true };
 }
@@ -462,43 +615,30 @@ export async function createShareLink(fileId: string) {
 	return { success: true, token, expiresAt: null, hasPassword: false };
 }
 
-export async function getDownloadUrl(storageKey: string) {
-	try {
-		const signedUrl = await getSignedUrl(
-			r2,
-			new GetObjectCommand({
-				Bucket: process.env.R2_BUCKET_NAME,
-				Key: storageKey,
-			}),
-			{ expiresIn: 3600 }, // 1 hour validity
-		);
-
-		return { success: true, url: signedUrl };
-	} catch (error) {
-		console.error("Error generating download URL:", error);
-		return { success: false, error: "Failed to generate signed URL" };
+export async function getDownloadUrl(
+	fileId: string,
+): Promise<{ success: true; url: string } | { success: false; error: string }> {
+	const session = await getSession();
+	if (!session?.user.id) {
+		return { success: false, error: "Unauthorized" };
 	}
+
+	const file = await getAccessibleFile(session, fileId);
+	if (!file) {
+		return { success: false, error: "File not found or unauthorized" };
+	}
+
+	if (
+		!isStorageKeyForOrganization(file.storageKey, file.organizationId, file.id)
+	) {
+		return { success: false, error: "Invalid storage key" };
+	}
+
+	return createSignedDownloadUrl(file.storageKey);
 }
 
 export async function getFileByShareToken(token: string) {
-	const [share] = await db
-		.select({
-			shareId: fileShares.id,
-			views: fileShares.views,
-			expiresAt: fileShares.expiresAt,
-			file: {
-				id: files.id,
-				name: files.name,
-				type: files.type,
-				size: files.size,
-				storageKey: files.storageKey,
-				createdAt: files.createdAt,
-				updatedAt: files.updatedAt,
-			},
-		})
-		.from(fileShares)
-		.innerJoin(files, eq(fileShares.fileId, files.id))
-		.where(eq(fileShares.token, token));
+	const share = await loadShareByToken(token);
 
 	if (!share) {
 		return { success: false, error: "Link not found or invalid" };
@@ -510,64 +650,113 @@ export async function getFileByShareToken(token: string) {
 		return { success: false, error: "Link has expired" };
 	}
 
-	// Increment views
+	const requiresPassword = !!share.passwordHash;
+	const unlocked = await isShareUnlocked(token, share.passwordHash);
+
+	return {
+		success: true,
+		requiresPassword,
+		unlocked,
+		data: toPublicFileMetadata(share.file),
+	};
+}
+
+export async function unlockShareLink(token: string, password: string) {
+	const share = await loadShareByToken(token);
+
+	if (!share) {
+		return { success: false, error: "Link not found or invalid" };
+	}
+
+	if (share.expiresAt && new Date() > share.expiresAt) {
+		await db.delete(fileShares).where(eq(fileShares.id, share.shareId));
+		return { success: false, error: "Link has expired" };
+	}
+
+	if (!share.passwordHash) {
+		return { success: true };
+	}
+
+	if (!password || !verifySharePassword(password, share.passwordHash)) {
+		return { success: false, error: "Incorrect password" };
+	}
+
+	const cookieStore = await cookies();
+	cookieStore.set(
+		getShareUnlockCookieName(token),
+		createShareUnlockValue(token, share.passwordHash),
+		getShareUnlockCookieOptions(),
+	);
+
+	return { success: true };
+}
+
+export async function getAuthorizedSharedFile(token: string) {
+	const share = await loadShareByToken(token);
+
+	if (!share) {
+		return { success: false, error: "Link not found or invalid" };
+	}
+
+	if (share.expiresAt && new Date() > share.expiresAt) {
+		await db.delete(fileShares).where(eq(fileShares.id, share.shareId));
+		return { success: false, error: "Link has expired" };
+	}
+
+	if (!(await isShareUnlocked(token, share.passwordHash))) {
+		return {
+			success: false,
+			error: "Password required",
+			requiresPassword: true,
+		};
+	}
+
+	if (
+		!isStorageKeyForOrganization(
+			share.file.storageKey,
+			share.file.organizationId,
+			share.file.id,
+		)
+	) {
+		return { success: false, error: "File is unavailable" };
+	}
+
+	const urlResult = await createSignedDownloadUrl(share.file.storageKey);
+	if (!urlResult.success || !urlResult.url) {
+		return { success: false, error: "Failed to generate download URL" };
+	}
+
 	await db
 		.update(fileShares)
 		.set({ views: share.views + 1 })
 		.where(eq(fileShares.id, share.shareId));
 
-	return { success: true, data: share.file };
+	return {
+		success: true,
+		data: toPublicFileMetadata(share.file),
+		downloadUrl: urlResult.url,
+	};
 }
 
 export async function getCodePreview(fileId: string) {
-	const session = await auth.api.getSession({ headers: await headers() });
+	const session = await getSession();
 	if (!session?.user.id) throw new Error("Unauthorized");
 
-	let [file] = session.session.activeOrganizationId
-		? await db
-				.select()
-				.from(files)
-				.where(
-					and(
-						eq(files.id, fileId),
-						eq(files.organizationId, session.session.activeOrganizationId),
-					),
-				)
-		: [];
-
-	if (!file) {
-		const [sharedFile] = await db
-			.select({
-				id: files.id,
-				name: files.name,
-				type: files.type,
-				organizationId: files.organizationId,
-				folderId: files.folderId,
-				uploadedBy: files.uploadedBy,
-				storageKey: files.storageKey,
-				size: files.size,
-				isEncrypted: files.isEncrypted,
-				createdAt: files.createdAt,
-				updatedAt: files.updatedAt,
-			})
-			.from(fileCollaborators)
-			.innerJoin(files, eq(fileCollaborators.fileId, files.id))
-			.where(
-				and(
-					eq(fileCollaborators.fileId, fileId),
-					eq(fileCollaborators.userId, session.user.id),
-				),
-			);
-
-		file = sharedFile;
-	}
-
+	const file = await getAccessibleFile(session, fileId);
 	if (!file) throw new Error("File not found or unauthorized");
 
-	const urlResult = await getDownloadUrl(file.storageKey);
+	if (
+		!isStorageKeyForOrganization(file.storageKey, file.organizationId, file.id)
+	) {
+		throw new Error("File not found or unauthorized");
+	}
+
+	const urlResult = await createSignedDownloadUrl(file.storageKey);
 	if (!urlResult.success || !urlResult.url) {
 		throw new Error("Failed to generate download URL");
 	}
+
+	const publicFile = toPublicFileMetadata(file);
 
 	try {
 		const response = await fetch(urlResult.url);
@@ -580,10 +769,14 @@ export async function getCodePreview(fileId: string) {
 			theme: "houston",
 		});
 
-		return { success: true, html: codeHtml, raw: text, file };
+		return { success: true, html: codeHtml, raw: text, file: publicFile };
 	} catch (e) {
 		console.error("Serverside fetch/Shiki error:", e);
-		return { success: false, error: "Failed to parse code natively", file };
+		return {
+			success: false,
+			error: "Failed to parse code natively",
+			file: publicFile,
+		};
 	}
 }
 
@@ -603,21 +796,22 @@ export async function updateShareLinkSettings(
 		.where(and(eq(files.id, fileId), eq(files.organizationId, orgId)));
 	if (!file) return { success: false, error: "File not found" };
 
-	let passwordHash: string | null = null;
-	if (settings.password) {
-		// Use native node crypto to hash the password
-		// We use a predefined salt or we can generate one. For simplicity and since we just need basic hash here without bringing in bcrypt:
-		passwordHash = scryptSync(settings.password, "bault-salt", 64).toString(
-			"hex",
-		);
+	const updateData: {
+		expiresAt: Date | null;
+		passwordHash?: string | null;
+	} = {
+		expiresAt: settings.expiresAt,
+	};
+
+	if (settings.password !== undefined) {
+		updateData.passwordHash = settings.password
+			? hashSharePassword(settings.password)
+			: null;
 	}
 
 	await db
 		.update(fileShares)
-		.set({
-			expiresAt: settings.expiresAt,
-			passwordHash: settings.password ? passwordHash : null,
-		})
+		.set(updateData)
 		.where(eq(fileShares.fileId, file.id));
 
 	revalidatePath("/");
@@ -712,6 +906,20 @@ export async function shareFileInternally(fileId: string, emails: string[]) {
 export async function getInternalCollaborators(fileId: string) {
 	const session = await auth.api.getSession({ headers: await headers() });
 	if (!session?.session.activeOrganizationId) return [];
+
+	const [file] = await db
+		.select({ id: files.id })
+		.from(files)
+		.where(
+			and(
+				eq(files.id, fileId),
+				eq(files.organizationId, session.session.activeOrganizationId),
+			),
+		);
+
+	if (!file) {
+		return [];
+	}
 
 	const collaborators = await db
 		.select({

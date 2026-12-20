@@ -65,9 +65,21 @@ export function PublicShareTab({
         else if (expirationStr === "24h") expiresAt.setHours(expiresAt.getHours() + 24);
         else if (expirationStr === "7d") expiresAt.setDate(expiresAt.getDate() + 7);
       }
-      const pw = hasPassword && password.trim() ? password.trim() : null;
+      if (hasPassword && !password.trim() && !initialHasPassword) {
+        toast.error("Enter a password to protect this link");
+        return;
+      }
 
-      const res = await updateShareLinkSettings(fileId, { expiresAt, password: pw });
+      const settings: { expiresAt: Date | null; password?: string | null } = {
+        expiresAt,
+      };
+      if (!hasPassword) {
+        settings.password = null;
+      } else if (password.trim()) {
+        settings.password = password.trim();
+      }
+
+      const res = await updateShareLinkSettings(fileId, settings);
       if (res.success) toast.success("Settings saved");
       else toast.error(res.error || "Failed to save settings");
     } catch {
